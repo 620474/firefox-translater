@@ -8,7 +8,7 @@ const contentCode = await readFile("content.js", "utf8");
 const actionsCode = await readFile("reader-actions.js", "utf8");
 const exportCode = await readFile("article-export.js", "utf8");
 
-function browserFixture(html) {
+function browserFixture(html, archives = new Map()) {
   const dom = new JSDOM(html, {
     url: "https://medium.com/@test/story",
     runScripts: "outside-only",
@@ -26,6 +26,21 @@ function browserFixture(html) {
       onMessage: { addListener(listener) { handle = listener; } },
       async sendMessage(message) {
         calls.push(message);
+        if (message.type === "ARTICLE_GET") return { ok: true, article: archives.get(message.page) || null };
+        if (message.type === "ARTICLE_MODE") {
+          const old = archives.get(message.page);
+          const article = message.enabled
+            ? { enabled: true, signature: message.signature,
+                blocks: old?.signature === message.signature ? old.blocks : {} }
+            : old ? { ...old, enabled: false } : null;
+          if (article) archives.set(message.page, article);
+          return { ok: true, article };
+        }
+        if (message.type === "ARTICLE_SAVE") {
+          const old = archives.get(message.page);
+          archives.set(message.page, { ...old, blocks: { ...old.blocks, ...Object.fromEntries(message.blocks) } });
+          return { ok: true };
+        }
         if (message.type === "SIGNATURE") return { ok: true, value: "gemini/test" };
         if (message.type === "CACHE_GET") return { ok: true, text: null };
         if (message.type === "CACHE_SET" || message.type === "PROGRESS") return { ok: true };
@@ -169,4 +184,31 @@ test("offline snapshot keeps Russian once, including after a stale translation m
     assert.match(snap.textContent,/const answer = 42;/);
   }
   dom.window.close();
+});
+
+test("reopening an article restores saved paragraphs even in a different order, without AI", async () => {
+  const archives = new Map();
+  const first = '<p>This is a <strong>powerful</strong> model.</p>';
+  const second = '<p>See <a href="/guide">the documentation</a> for details.</p>';
+  const initial = browserFixture('<article>' + first + second + '</article>', archives);
+  assert.equal((await initial.getHandler()({ type: "TRANSLATE" })).ok, true);
+  initial.dom.window.close();
+  const reopened = browserFixture('<article>' + second + first + '</article>', archives);
+  try {
+    for (let i = 0; i < 40 && reopened.document.querySelectorAll("[data-aiar-translation]").length < 2; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.deepEqual([...reopened.document.querySelectorAll("[data-aiar-translation]")].map(e => e.textContent),
+      ["Смотри документацию для подробностей.", "Это мощная модель."]);
+    assert.equal(reopened.calls.filter(c => c.type === "GENERATE").length, 0);
+    assert.equal((await reopened.getHandler()({ type: "ORIGINAL" })).ok, true);
+  } finally { reopened.dom.window.close(); }
+  const original = browserFixture('<article>' + first + second + '</article>', archives);
+  try {
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(original.document.querySelectorAll("[data-aiar-translation]").length, 0);
+    assert.equal((await original.getHandler()({ type: "TRANSLATE" })).ok, true);
+    assert.equal(original.document.querySelectorAll("[data-aiar-translation]").length, 2);
+    assert.equal(original.calls.filter(c => c.type === "GENERATE").length, 0);
+  } finally { original.dom.window.close(); }
 });

@@ -10,7 +10,11 @@
   if (!readerActions) throw Error("AI Article Reader actions were not loaded");
 
   const translated = new Map();
+  // A live DOM change invalidates the current node until the user explicitly translates again.
+  const invalidated = new WeakSet();
   let translationGeneration = 0, activeTranslation = null;
+  let autoPage = null, autoArchive = null, autoTimer = null, autoLoading = false;
+  const pageIdentity = () => window.location ? window.location.origin + window.location.pathname : null;
   let busy = false, summaryHost = null, summaryOutput = null;
   let summaryHeading = null, copyResultButton = null, saveResultButton = null;
   let activeResult = null, latestSelection = null;
@@ -166,7 +170,10 @@
     for (const [element, record] of translated) {
       if (!element.isConnected || !record.replacement.isConnected ||
           record.replacement.previousSibling !== element ||
-          domFingerprint(element) !== record.fingerprint) restoreRecord(element);
+          domFingerprint(element) !== record.fingerprint) {
+        invalidated.add(element);
+        restoreRecord(element);
+      }
     }
   }
   function snapshotElements() {
@@ -196,7 +203,11 @@
   }
   function applyBlock(item, ast) {
     if (!item.element.isConnected) return;
-    if (domFingerprint(item.element) !== item.fingerprint) return;
+    if (domFingerprint(item.element) !== item.fingerprint) {
+      invalidated.add(item.element);
+      return;
+    }
+    invalidated.delete(item.element);
     const replacement = renderTranslation(item.element, ast, item.slots);
     const oldDisplay = item.element.style.getPropertyValue("display");
     const oldPriority = item.element.style.getPropertyPriority("display");
@@ -204,8 +215,45 @@
     item.element.style.setProperty("display", "none", "important");
     translated.set(item.element, { replacement, oldDisplay, oldPriority, fingerprint: item.fingerprint });
   }
-  async function translateBatch(batch, signature, generation) {
-    const current = () => generation === translationGeneration;
+  function applySaved(items, archive, automatic = false) {
+    if (!archive?.enabled) return items;
+    return items.filter(item => {
+      if (automatic && invalidated.has(item.element)) return true;
+      const key = cacheKey(archive.signature, [item]);
+      const text = archive.blocks?.[key];
+      if (typeof text !== "string") return true;
+      try {
+        const ast = core.parseTagged(text, [...item.slots.keys()]);
+        applyBlock(item, ast);
+        return !translated.has(item.element);
+      } catch { return true; }
+    });
+  }
+  async function restoreSaved() {
+    if (!window.document || !window.location || busy || autoLoading) return;
+    autoLoading = true;
+    const page = pageIdentity();
+    const generation = translationGeneration;
+    const current = () => !busy && generation === translationGeneration && page === pageIdentity();
+    try {
+      if (autoPage !== page) {
+        const archive = (await call("ARTICLE_GET", { page })).article;
+        if (!current()) return;
+        const signature = archive?.enabled ? (await call("SIGNATURE")).value : null;
+        if (!current()) return;
+        autoPage = page;
+        autoArchive = signature === archive?.signature ? archive : null;
+      }
+      if (current() && autoArchive?.enabled) applySaved(snapshotElements(), autoArchive, true);
+    } catch { /* Loading a page must never trigger a paid request or block the original. */ }
+    finally { autoLoading = false; }
+  }
+  function scheduleRestore(delay = 150) {
+    if (!window.document || autoTimer !== null) return;
+    autoTimer = setTimeout(() => { autoTimer = null; void restoreSaved(); }, delay);
+  }
+  async function translateBatch(batch, signature, generation, page) {
+    const current = () => generation === translationGeneration && page === pageIdentity();
     if (!current()) return;
     const items = batch.map((item, index) => ({ ...item, id: String(index) }));
     const payload = items.map(item => ({ id: item.id, text: item.source }));
@@ -227,28 +275,37 @@
     if (!current()) return;
     const parsed = core.parseTranslations(response, items.map(item => item.id));
     const ready = items.map(item => ({ item, ast: core.parseTagged(parsed.get(item.id), [...item.slots.keys()]) }));
+    // Persist each validated paragraph before changing the visible page.
+    await call("ARTICLE_SAVE", { page, signature, blocks: items.map(item =>
+      [cacheKey(signature, [item]), parsed.get(item.id)]) });
+    if (!current()) return;
     for (const { item, ast } of ready) applyBlock(item, ast);
-    if (!cached && current()) await call("CACHE_SET", { key, text: response });
+    if (!cached && current()) {
+      try { await call("CACHE_SET", { key, text: response }); } catch { /* Archive is already saved. */ }
+    }
   }
   async function translate() {
     if (busy) throw Error("Дождитесь завершения предыдущей операции");
     busy = true;
     const generation = ++translationGeneration;
     activeTranslation = generation;
-    const current = () => generation === translationGeneration;
+    const page = pageIdentity();
+    const current = () => generation === translationGeneration && page === pageIdentity();
     try {
-      const items = snapshotElements();
-      if (!items.length) { await progress("translate", 1, 1); return; }
-      const batches = core.batches(items);
       const signature = (await call("SIGNATURE")).value;
       if (!current()) return;
+      const archive = (await call("ARTICLE_MODE", { page, enabled: true, signature })).article;
+      if (!current()) return;
+      const items = applySaved(snapshotElements(), archive);
+      if (!items.length) { await progress("translate", 1, 1); return; }
+      const batches = core.batches(items);
       let index = 0, done = 0, failed = 0;
       const errors = [];
       await progress("translate", 0, batches.length);
       async function worker() {
         while (current() && index < batches.length) {
           const batch = batches[index++];
-          try { await translateBatch(batch, signature, generation); }
+          try { await translateBatch(batch, signature, generation, page); }
           catch (error) {
             if (current()) { failed++; errors.push(error.message || String(error)); }
           } finally {
@@ -264,13 +321,22 @@
     } finally {
       // A cancelled worker must not release a newer translation, summary or selection action.
       if (activeTranslation === generation) { busy = false; activeTranslation = null; }
-      if (!busy) reconcileTranslations();
+      if (!busy) {
+        reconcileTranslations();
+        // Reload the merged archive, including results from both workers.
+        if (current()) autoPage = null;
+        scheduleRestore();
+      }
     }
   }
-  function restore() {
+  async function restore() {
     translationGeneration++;
     if (activeTranslation !== null) { activeTranslation = null; busy = false; }
+    const page = pageIdentity();
+    autoPage = page;
+    autoArchive = null;
     for (const element of [...translated.keys()]) restoreRecord(element);
+    await call("ARTICLE_MODE", { page, enabled: false });
   }
   function originalText() {
     reconcileTranslations();
@@ -450,17 +516,32 @@
       await progress("summary", chunks.length, chunks.length);
     } finally { busy = false; reconcileTranslations(); }
   }
-  const observer = new MutationObserver(() => {
+  const observer = new MutationObserver(records => {
+    if (!window.document) return;
     if (!busy && translated.size) reconcileTranslations();
+    if (!busy && (autoPage !== pageIdentity() || (autoArchive?.enabled &&
+        records.some(record => record.type === "childList" || record.type === "characterData")))) {
+      scheduleRestore();
+    }
   });
   observer.observe(document.documentElement, {
     subtree: true, childList: true, characterData: true, attributes: true
   });
+  window.addEventListener("popstate", () => scheduleRestore());
+  // Firefox storage changes invalidate the in-memory archive (including cache clear).
+  browser.storage.onChanged?.addListener((changes, area) => {
+    if (area === "local" && Object.hasOwn(changes, "aiar-article-v1:" + pageIdentity())) {
+      autoPage = null;
+      autoArchive = null;
+      scheduleRestore();
+    }
+  });
+  scheduleRestore(0);
   browser.runtime.onMessage.addListener(async message => {
     if (!["TRANSLATE", "ORIGINAL", "SUMMARY", "SELECTION_ACTION", "EXPORT_ARTICLE"].includes(message?.type)) return undefined;
     try {
       if (message.type === "TRANSLATE") await translate();
-      if (message.type === "ORIGINAL") restore();
+      if (message.type === "ORIGINAL") await restore();
       if (message.type === "SUMMARY") await summary(message.length);
       if (message.type === "SELECTION_ACTION") await selectionAction(message.actionId);
       if (message.type === "EXPORT_ARTICLE") await exportArticle(message.format);

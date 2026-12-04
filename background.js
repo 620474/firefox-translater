@@ -227,6 +227,55 @@ async function models() {
 // Cache v3: one storage key per translation, a small metadata index, and zero
 // storage writes on CACHE_GET (including misses). The v2 object is read-only
 // during migration so that existing translations are not lost on upgrade.
+const ARTICLE_PREFIX = "aiar-article-v1:";
+function articleStorageKey(message, sender) {
+  if (!sender.tab || sender.frameId !== 0) throw Error("Недопустимый запрос");
+  const url = new URL(sender.tab.url || sender.url);
+  const page = url.origin + url.pathname;
+  if (!["https:", "http:"].includes(url.protocol) || message.page !== page) {
+    throw Error("Страница изменилась");
+  }
+  return ARTICLE_PREFIX + page;
+}
+function validArticleSignature(signature) {
+  return typeof signature === "string" && signature.length > 0 && signature.length <= 500;
+}
+async function readArticle(key) {
+  return (await browser.storage.local.get(key))[key] || null;
+}
+async function setArticleMode(key, message) {
+  return withCache(async () => {
+    const old = await readArticle(key);
+    if (!message.enabled && !old) return null;
+    if (message.enabled && !validArticleSignature(message.signature)) {
+      throw Error("Некорректная версия перевода");
+    }
+    const article = message.enabled
+      ? { enabled: true, signature: message.signature,
+          blocks: old?.signature === message.signature ? old.blocks : {} }
+      : { ...old, enabled: false };
+    await browser.storage.local.set({ [key]: article });
+    return article;
+  });
+}
+async function saveArticleBlocks(key, message) {
+  return withCache(async () => {
+    const old = await readArticle(key);
+    if (!old?.enabled || old.signature !== message.signature) {
+      throw Error("Режим перевода изменился");
+    }
+    if (!Array.isArray(message.blocks) || message.blocks.length > 100 ||
+        JSON.stringify(message.blocks).length > 200000 ||
+        !message.blocks.every(pair => Array.isArray(pair) && pair.length === 2 &&
+          typeof pair[0] === "string" && /^[a-f0-9]+-\d+$/.test(pair[0]) &&
+          typeof pair[1] === "string" && pair[1].length <= 100000)) {
+      throw Error("Некорректные блоки перевода");
+    }
+    // Per-page archive: independent of the viewport, batch boundaries and cache TTL.
+    const article = { ...old, blocks: { ...old.blocks, ...Object.fromEntries(message.blocks) } };
+    await browser.storage.local.set({ [key]: article });
+  });
+}
 const CACHE_PREFIX = "aiar-cache-v3:";
 const CACHE_INDEX_KEY = "aiar-cache-index-v3";
 const CACHE_TTL_MS = 30 * 86400000;
@@ -503,6 +552,14 @@ browser.runtime.onMessage.addListener(async (message, sender) => {
           done: message.done, total: message.total
         }, { frameId: 0 }).catch(() => {});
         return { ok: true };
+      case "ARTICLE_GET":
+        return { ok: true, article: await readArticle(articleStorageKey(message, sender)) };
+      case "ARTICLE_MODE":
+        if (typeof message.enabled !== "boolean") throw Error("Некорректный режим");
+        return { ok: true, article: await setArticleMode(articleStorageKey(message, sender), message) };
+      case "ARTICLE_SAVE":
+        await saveArticleBlocks(articleStorageKey(message, sender), message);
+        return { ok: true };
       case "CACHE_GET":
         if (!sender.tab || sender.frameId !== 0) throw Error("Недопустимый запрос");
         return { ok: true, text: await getCache(String(message.key || "").slice(0, 150)) };
@@ -518,7 +575,7 @@ browser.runtime.onMessage.addListener(async (message, sender) => {
         await withCache(async () => {
           const old = await browser.storage.local.get(null);
           const cacheKeys = Object.keys(old).filter(key =>
-            key.startsWith("cache:") || key.startsWith(CACHE_PREFIX) ||
+            key.startsWith("cache:") || key.startsWith(CACHE_PREFIX) || key.startsWith(ARTICLE_PREFIX) ||
             key === CACHE_INDEX_KEY || key === "translationCacheV2"
           );
           if (cacheKeys.length) await browser.storage.local.remove(cacheKeys);

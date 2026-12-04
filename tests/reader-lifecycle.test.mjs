@@ -9,12 +9,24 @@ function fixture(html, before = async () => {}) {
   const dom = new JSDOM('<article>' + html + '</article>', { url: 'https://example.com/article', runScripts: 'outside-only', pretendToBeVisual: true });
   const { window } = dom;
   window.HTMLElement.prototype.getBoundingClientRect = () => ({ width: 350, height: 55, top: 20, bottom: 75 });
+  let archive = null;
   let handler;
   const calls = [];
   window.browser = { storage: { local: { get: async () => ({}) } }, runtime: {
     onMessage: { addListener(fn) { handler = fn; } },
     async sendMessage(m) {
       calls.push(m);
+      if (m.type === "ARTICLE_GET") return { ok: true, article: archive };
+      if (m.type === "ARTICLE_MODE") {
+        if (m.enabled) archive = { enabled: true, signature: m.signature, blocks: archive?.signature === m.signature ? archive.blocks : {} };
+        else if (archive) archive = { ...archive, enabled: false };
+        return { ok: true, article: archive };
+      }
+      if (m.type === "ARTICLE_SAVE") {
+        if (!archive?.enabled || archive.signature !== m.signature) return { ok: false, error: "Mode changed" };
+        archive = { ...archive, blocks: { ...archive.blocks, ...Object.fromEntries(m.blocks) } };
+        return { ok: true };
+      }
       if (m.type === 'SIGNATURE') return { ok: true, value: 'test/model' };
       if (m.type === 'CACHE_GET') return { ok: true, text: null };
       if (m.type === 'CACHE_SET' || m.type === 'PROGRESS') return { ok: true };
@@ -83,6 +95,9 @@ test('code and href changes invalidate visible translations without leaking code
   await tick();
   assert.equal(f.document.querySelectorAll('[data-aiar-translation]').length, 0);
   assert.equal(f.document.querySelector('#p').style.display, '');
+  // Automatic restoration must not undo the invalidation after its debounce either.
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(f.document.querySelectorAll('[data-aiar-translation]').length, 0);
   await f.send({ type: 'TRANSLATE' });
   f.document.querySelector('#p a').setAttribute('href', '/private-new');
   await tick();
