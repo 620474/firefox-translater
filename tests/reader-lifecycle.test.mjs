@@ -95,6 +95,9 @@ test('code and href changes invalidate visible translations without leaking code
   await tick();
   assert.equal(f.document.querySelectorAll('[data-aiar-translation]').length, 0);
   assert.equal(f.document.querySelector('#p').style.display, '');
+  // Automatic restoration must not undo the invalidation after its debounce either.
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(f.document.querySelectorAll('[data-aiar-translation]').length, 0);
   await f.send({ type: 'TRANSLATE' });
   f.document.querySelector('#p a').setAttribute('href', '/private-new');
   await tick();
