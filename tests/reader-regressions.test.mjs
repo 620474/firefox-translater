@@ -15,6 +15,7 @@ function fixture(html, generate) {
   const { window } = dom;
   window.HTMLElement.prototype.getBoundingClientRect = () => ({ width: 350, height: 55, top: 20, bottom: 75 });
   const calls = [], cache = new Map();
+  let archive = null;
   let handle;
   window.browser = {
     storage: { local: { get: async () => ({}) } },
@@ -22,6 +23,17 @@ function fixture(html, generate) {
       onMessage: { addListener(listener) { handle = listener; } },
       async sendMessage(message) {
         calls.push(message);
+        if (message.type === "ARTICLE_GET") return { ok: true, article: archive };
+        if (message.type === "ARTICLE_MODE") {
+          if (message.enabled) archive = { enabled: true, signature: message.signature, blocks: archive?.signature === message.signature ? archive.blocks : {} };
+          else if (archive) archive = { ...archive, enabled: false };
+          return { ok: true, article: archive };
+        }
+        if (message.type === "ARTICLE_SAVE") {
+          if (!archive?.enabled || archive.signature !== message.signature) return { ok: false, error: "Mode changed" };
+          archive = { ...archive, blocks: { ...archive.blocks, ...Object.fromEntries(message.blocks) } };
+          return { ok: true };
+        }
         if (message.type === "SIGNATURE") return { ok: true, value: "test/model" };
         if (message.type === "PROGRESS") return { ok: true };
         if (message.type === "CACHE_GET") return { ok: true, text: cache.get(message.key) || null };
