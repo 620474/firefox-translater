@@ -12,7 +12,7 @@
   const translated = new Map();
   let translationGeneration = 0, activeTranslation = null;
   let autoPage = null, autoArchive = null, autoTimer = null, autoLoading = false;
-  const pageIdentity = () => location.origin + location.pathname;
+  const pageIdentity = () => window.location ? window.location.origin + window.location.pathname : null;
   let busy = false, summaryHost = null, summaryOutput = null;
   let summaryHeading = null, copyResultButton = null, saveResultButton = null;
   let activeResult = null, latestSelection = null;
@@ -220,7 +220,7 @@
     });
   }
   async function restoreSaved() {
-    if (busy || autoLoading) return;
+    if (!window.document || !window.location || busy || autoLoading) return;
     autoLoading = true;
     const page = pageIdentity();
     const generation = translationGeneration;
@@ -239,7 +239,7 @@
     finally { autoLoading = false; }
   }
   function scheduleRestore(delay = 150) {
-    if (autoTimer !== null) return;
+    if (!window.document || autoTimer !== null) return;
     autoTimer = setTimeout(() => { autoTimer = null; void restoreSaved(); }, delay);
   }
   async function translateBatch(batch, signature, generation, page) {
@@ -507,6 +507,7 @@
     } finally { busy = false; reconcileTranslations(); }
   }
   const observer = new MutationObserver(records => {
+    if (!window.document) return;
     if (!busy && translated.size) reconcileTranslations();
     if (!busy && (autoPage !== pageIdentity() || (autoArchive?.enabled &&
         records.some(record => record.type === "childList" || record.type === "characterData")))) {
