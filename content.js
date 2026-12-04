@@ -10,6 +10,8 @@
   if (!readerActions) throw Error("AI Article Reader actions were not loaded");
 
   const translated = new Map();
+  // A live DOM change invalidates the current node until the user explicitly translates again.
+  const invalidated = new WeakSet();
   let translationGeneration = 0, activeTranslation = null;
   let autoPage = null, autoArchive = null, autoTimer = null, autoLoading = false;
   const pageIdentity = () => window.location ? window.location.origin + window.location.pathname : null;
@@ -168,7 +170,10 @@
     for (const [element, record] of translated) {
       if (!element.isConnected || !record.replacement.isConnected ||
           record.replacement.previousSibling !== element ||
-          domFingerprint(element) !== record.fingerprint) restoreRecord(element);
+          domFingerprint(element) !== record.fingerprint) {
+        invalidated.add(element);
+        restoreRecord(element);
+      }
     }
   }
   function snapshotElements() {
@@ -198,7 +203,11 @@
   }
   function applyBlock(item, ast) {
     if (!item.element.isConnected) return;
-    if (domFingerprint(item.element) !== item.fingerprint) return;
+    if (domFingerprint(item.element) !== item.fingerprint) {
+      invalidated.add(item.element);
+      return;
+    }
+    invalidated.delete(item.element);
     const replacement = renderTranslation(item.element, ast, item.slots);
     const oldDisplay = item.element.style.getPropertyValue("display");
     const oldPriority = item.element.style.getPropertyPriority("display");
@@ -206,9 +215,10 @@
     item.element.style.setProperty("display", "none", "important");
     translated.set(item.element, { replacement, oldDisplay, oldPriority, fingerprint: item.fingerprint });
   }
-  function applySaved(items, archive) {
+  function applySaved(items, archive, automatic = false) {
     if (!archive?.enabled) return items;
     return items.filter(item => {
+      if (automatic && invalidated.has(item.element)) return true;
       const key = cacheKey(archive.signature, [item]);
       const text = archive.blocks?.[key];
       if (typeof text !== "string") return true;
@@ -234,7 +244,7 @@
         autoPage = page;
         autoArchive = signature === archive?.signature ? archive : null;
       }
-      if (current() && autoArchive?.enabled) applySaved(snapshotElements(), autoArchive);
+      if (current() && autoArchive?.enabled) applySaved(snapshotElements(), autoArchive, true);
     } catch { /* Loading a page must never trigger a paid request or block the original. */ }
     finally { autoLoading = false; }
   }
