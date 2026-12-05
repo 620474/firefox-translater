@@ -55,17 +55,30 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          tag="$(git tag --points-at HEAD | grep -E '^v[0-9]+\\.[0-9]+\\.[0-9]+ | sort -V | tail -n 1)"
-          if [ -z "$tag" ]; then
-            echo "Release failed without a version tag; cannot recover." >&2
+          # Pick the highest stable version at this commit; other tags are irrelevant.
+          tag=''
+          tags="$(git tag --points-at HEAD --sort=-version:refname)"
+          while IFS= read -r candidate; do
+            if [[ "$candidate" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              tag="$candidate"
+              break
+            fi
+          done <<< "$tags"
+          if [[ -z "$tag" ]]; then
+            echo "::error::No version tag at HEAD. Fix the original Semantic Release failure before retrying." >&2
             exit 1
           fi
+
           shopt -s nullglob
-          assets=(dist/*.xpi dist/*.user.js dist/*.koplugin.zip dist/firefox-translator-v*.zip)
-          if [ "${#assets[@]}" -lt 4 ]; then
-            echo "Signed release assets are incomplete; cannot recover." >&2
+          xpis=(dist/*.xpi)
+          userscripts=(dist/*.user.js)
+          koreader=(dist/*.koplugin.zip)
+          source_zips=(dist/firefox-translator-v*.zip)
+          if (( ${#xpis[@]} == 0 || ${#userscripts[@]} == 0 || ${#koreader[@]} == 0 || ${#source_zips[@]} == 0 )); then
+            echo "::error::Recovery needs a signed XPI, an EinkBro userscript, a KOReader ZIP, and a Firefox source ZIP." >&2
             exit 1
           fi
+          assets=("${xpis[@]}" "${userscripts[@]}" "${koreader[@]}" "${source_zips[@]}")
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "${assets[@]}" --clobber
           else
